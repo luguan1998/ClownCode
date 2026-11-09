@@ -37,6 +37,7 @@ import {
 } from './codexShim.js'
 import { buildAnthropicUsageFromRawUsage } from './cacheMetrics.js'
 import { compressToolHistory } from './compressToolHistory.js'
+import { TOOL_SEARCH_TOOL_NAME } from '../../tools/ToolSearchTool/constants.js'
 import { fetchWithProxyRetry } from './fetchWithProxyRetry.js'
 import {
   getConfiguredApiKey,
@@ -649,7 +650,7 @@ function convertTools(
   tools: Array<{ name: string; description?: string; input_schema?: Record<string, unknown> }>,
 ): OpenAITool[] {
   return tools
-    .filter(t => t.name !== 'ToolSearchTool') // Not relevant for OpenAI
+    .filter(t => t.name !== TOOL_SEARCH_TOOL_NAME) // Not relevant for OpenAI
     .map(t => {
       const schema = { ...(t.input_schema ?? { type: 'object', properties: {} }) } as Record<string, unknown>
 

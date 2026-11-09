@@ -182,6 +182,14 @@ export function getToolSearchMode(): ToolSearchMode {
     return 'standard'
   }
 
+  // The OpenAI-compatible shim has no tool_reference / defer_loading
+  // equivalent: ToolSearch results are reduced to plain text, so a deferred
+  // tool can never actually be loaded. Force every tool inline instead of
+  // hiding deferred tools behind a tool that cannot resolve them.
+  if (getAPIProvider() === 'openai') {
+    return 'standard'
+  }
+
   const value = process.env.ENABLE_TOOL_SEARCH
 
   // Handle auto:N syntax - check edge cases first

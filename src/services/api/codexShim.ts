@@ -1,4 +1,5 @@
 import { APIError } from '@anthropic-ai/sdk'
+import { TOOL_SEARCH_TOOL_NAME } from '../../tools/ToolSearchTool/constants.js'
 import { buildAnthropicUsageFromRawUsage } from './cacheMetrics.js'
 import { sanitizeSchemaForOpenAICompat } from './openaiSchemaSanitizer.js'
 import {
@@ -362,7 +363,7 @@ export function convertToolsToResponsesTools(
   tools: Array<{ name?: string; description?: string; input_schema?: Record<string, unknown> }>,
 ): ResponsesTool[] {
   return tools
-    .filter(tool => tool.name && tool.name !== 'ToolSearchTool')
+    .filter(tool => tool.name && tool.name !== TOOL_SEARCH_TOOL_NAME)
     .map(tool => {
       const rawParameters = tool.input_schema ?? { type: 'object', properties: {} }
       // Codex requires strict schemas: all properties must be required
