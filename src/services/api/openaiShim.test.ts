@@ -3447,3 +3447,269 @@ test('non-streaming: accepts reasoning alias as thinking block', async () => {
     { type: 'text', text: 'The answer.' },
   ])
 })
+
+function chatChunk(delta: Record<string, unknown>, finishReason: string | null = null) {
+  return {
+    id: 'chatcmpl-1',
+    object: 'chat.completion.chunk',
+    model: 'test-model',
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  }
+}
+
+test('streaming: does not close an incomplete tool block when the next call starts', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      chatChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'WebFetch', arguments: '{"url":"' },
+          },
+        ],
+      }),
+      chatChunk({
+        tool_calls: [
+          {
+            index: 1,
+            id: 'call-2',
+            type: 'function',
+            function: { name: 'WebFetch', arguments: '{"url":"https://b"}' },
+          },
+        ],
+      }),
+      // Interleaved continuation for the first call: must not be dropped.
+      chatChunk({ tool_calls: [{ index: 0, function: { arguments: 'https://a"}' } }] }),
+      chatChunk({}, 'tool_calls'),
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'test-model',
+      messages: [{ role: 'user', content: 'fetch both' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) events.push(event)
+
+  const start1 = events.findIndex(
+    e =>
+      e.type === 'content_block_start' &&
+      (e.content_block as Record<string, unknown>)?.id === 'call-2',
+  )
+  const stop0 = events.findIndex(
+    e => e.type === 'content_block_stop' && e.index === 0,
+  )
+  expect(start1).toBeGreaterThanOrEqual(0)
+  expect(stop0).toBeGreaterThanOrEqual(0)
+  // Block 0 must stay open past the start of block 1, otherwise the later
+  // interleaved fragment would be dropped.
+  expect(stop0).toBeGreaterThan(start1)
+
+  const args0 = events
+    .filter(
+      e =>
+        e.type === 'content_block_delta' &&
+        e.index === 0 &&
+        (e.delta as Record<string, unknown>)?.type === 'input_json_delta',
+    )
+    .map(e => String((e.delta as Record<string, unknown>).partial_json ?? ''))
+    .join('')
+  expect(args0).toBe('{"url":"https://a"}')
+})
+
+test('streaming: finish_reason=length does not repair truncated tool arguments', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      chatChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'WebFetch', arguments: '{"url":"https://exa' },
+          },
+        ],
+      }),
+      chatChunk({
+        tool_calls: [
+          {
+            index: 1,
+            id: 'call-2',
+            type: 'function',
+            function: { name: 'Bash', arguments: '{"command":"ls' },
+          },
+        ],
+      }),
+      chatChunk({}, 'length'),
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'test-model',
+      messages: [{ role: 'user', content: 'do things' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) events.push(event)
+
+  const joined = (index: number) =>
+    events
+      .filter(
+        e =>
+          e.type === 'content_block_delta' &&
+          e.index === index &&
+          (e.delta as Record<string, unknown>)?.type === 'input_json_delta',
+      )
+      .map(e => String((e.delta as Record<string, unknown>).partial_json ?? ''))
+      .join('')
+
+  // Raw truncated payloads only: no closing brace/bracket may be appended.
+  expect(joined(0)).toBe('{"url":"https://exa')
+  expect(joined(1)).toBe('{"command":"ls')
+})
+
+test('streaming: plain-string tool arguments are not closed early', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      chatChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'Bash', arguments: 'pwd' },
+          },
+        ],
+      }),
+      chatChunk({
+        tool_calls: [
+          {
+            index: 1,
+            id: 'call-2',
+            type: 'function',
+            function: { name: 'WebFetch', arguments: '{"url":"https://b"}' },
+          },
+        ],
+      }),
+      chatChunk({}, 'tool_calls'),
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'test-model',
+      messages: [{ role: 'user', content: 'run and fetch' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) events.push(event)
+
+  const start1 = events.findIndex(
+    e =>
+      e.type === 'content_block_start' &&
+      (e.content_block as Record<string, unknown>)?.id === 'call-2',
+  )
+  const stop0 = events.findIndex(
+    e => e.type === 'content_block_stop' && e.index === 0,
+  )
+  expect(stop0).toBeGreaterThan(start1)
+
+  const args0 = events
+    .filter(
+      e =>
+        e.type === 'content_block_delta' &&
+        e.index === 0 &&
+        (e.delta as Record<string, unknown>)?.type === 'input_json_delta',
+    )
+    .map(e => String((e.delta as Record<string, unknown>).partial_json ?? ''))
+    .join('')
+  expect(args0).toBe('{"command":"pwd"}')
+})
+
+test('streaming: complete JSON-string args for mapped tools are normalized on early close', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      chatChunk({
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'Bash', arguments: '"pwd"' },
+          },
+        ],
+      }),
+      chatChunk({
+        tool_calls: [
+          {
+            index: 1,
+            id: 'call-2',
+            type: 'function',
+            function: { name: 'WebFetch', arguments: '{"url":"https://b"}' },
+          },
+        ],
+      }),
+      chatChunk({}, 'tool_calls'),
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'test-model',
+      messages: [{ role: 'user', content: 'run' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) events.push(event)
+
+  const start1 = events.findIndex(
+    e =>
+      e.type === 'content_block_start' &&
+      (e.content_block as Record<string, unknown>)?.id === 'call-2',
+  )
+  const stop0 = events.findIndex(
+    e => e.type === 'content_block_stop' && e.index === 0,
+  )
+  expect(stop0).toBeGreaterThanOrEqual(0)
+  expect(stop0).toBeLessThan(start1)
+
+  const args0 = events
+    .filter(
+      e =>
+        e.type === 'content_block_delta' &&
+        e.index === 0 &&
+        (e.delta as Record<string, unknown>)?.type === 'input_json_delta',
+    )
+    .map(e => String((e.delta as Record<string, unknown>).partial_json ?? ''))
+    .join('')
+  expect(args0).toBe('{"command":"pwd"}')
+})

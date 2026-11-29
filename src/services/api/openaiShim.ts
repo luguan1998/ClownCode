@@ -912,11 +912,42 @@ async function* openaiStreamToAnthropic(
   }
 
   /**
+   * Whether a tool call is complete enough to close before finish_reason.
+   *
+   * OpenAI does not guarantee that parallel tool-call deltas arrive in a
+   * contiguous, index-ordered stream. Treat "the next call started" as
+   * evidence only when the previous call's arguments are already a complete
+   * JSON value. Empty buffers and non-JSON plain-string arguments stay open
+   * until finish_reason — closing them early could silently drop later
+   * fragments.
+   */
+  const isCompleteToolArgumentBuffer = (tc: ActiveToolCall): boolean => {
+    if (tc.jsonBuffer.length === 0) return false
+    try {
+      JSON.parse(tc.jsonBuffer)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Structural repair (closing a truncated object) is only allowed when the
+   * provider gave a terminal finish that is not a truncation. Doing it on
+   * 'length' or on an early close can turn genuinely incomplete arguments
+   * into syntactically valid — and therefore executable — tool input.
+   */
+  const allowsStructuralRepair = (finishReason: string | null): boolean =>
+    finishReason === 'tool_calls' || finishReason === 'stop'
+
+  /**
    * Emit the trailing input_json_delta (normalization / JSON repair) and the
    * content_block_stop for one tool call.
    *
    * `finishReason` is null when the call is closed early because a later call
-   * started. Only a 'length' finish means the buffer may be truncated.
+   * started. Structural repair is reserved for `tool_calls`/`stop`; `length`,
+   * early closes, and unknown provider stops must not turn a truncated buffer
+   * into executable input.
    */
   const closeToolCall = async function* (
     tc: ActiveToolCall,
@@ -924,11 +955,7 @@ async function* openaiStreamToAnthropic(
   ) {
     if (tc.normalizeAtStop) {
       let partialJson: string
-      if (finishReason === 'length') {
-        // Truncated by max tokens — preserve raw buffer to avoid turning an
-        // incomplete tool call into an executable command.
-        partialJson = tc.jsonBuffer
-      } else {
+      if (allowsStructuralRepair(finishReason)) {
         const repairedStructuredJson = repairPossiblyTruncatedObjectJson(
           tc.jsonBuffer,
         )
@@ -939,22 +966,38 @@ async function* openaiStreamToAnthropic(
             normalizeToolArguments(tc.name, tc.jsonBuffer),
           )
         }
+      } else if (isCompleteToolArgumentBuffer(tc)) {
+        // Complete JSON but no terminal finish yet (early close, or a
+        // non-truncating provider stop we do not recognize). Normalizing a
+        // complete value is safe and keeps plain JSON-string arguments
+        // working for mapped tools; no structure is invented.
+        partialJson = JSON.stringify(
+          normalizeToolArguments(tc.name, tc.jsonBuffer),
+        )
+      } else {
+        // No terminal evidence of completeness ('length', early close, or a
+        // provider-specific stop). Preserve the raw buffer: if it is not
+        // valid JSON the downstream parse fails and the tool errors instead
+        // of executing a salvaged, possibly incomplete argument.
+        partialJson = tc.jsonBuffer
       }
 
-      yield {
-        type: 'content_block_delta',
-        index: tc.index,
-        delta: {
-          type: 'input_json_delta',
-          partial_json: partialJson,
-        },
+      if (partialJson.length > 0) {
+        yield {
+          type: 'content_block_delta',
+          index: tc.index,
+          delta: {
+            type: 'input_json_delta',
+            partial_json: partialJson,
+          },
+        }
       }
       yield { type: 'content_block_stop', index: tc.index }
       return
     }
 
     let suffixToAdd = ''
-    if (tc.jsonBuffer) {
+    if (allowsStructuralRepair(finishReason) && tc.jsonBuffer) {
       try {
         JSON.parse(tc.jsonBuffer)
       } catch {
@@ -1065,14 +1108,17 @@ async function* openaiStreamToAnthropic(
         if (delta.tool_calls) {
           for (const tc of delta.tool_calls) {
             if (tc.id && tc.function?.name) {
-              // A new tool call means every earlier call has finished sending
-              // its arguments (OpenAI streams tool calls sequentially). Close
-              // those blocks now so query.ts can start executing them while
-              // this and later calls are still streaming.
-              for (const pending of activeToolCalls.values()) {
+              // A new tool call is evidence that earlier calls are done, but
+              // OpenAI does not guarantee contiguous, index-ordered deltas.
+              // Close only the leading run of calls whose arguments already
+              // form complete JSON; leave the rest open so a provider that
+              // interleaves fragments cannot lose them. Closing in map order
+              // also keeps emitted content blocks in model order.
+              for (const [openaiIndex, pending] of activeToolCalls) {
+                if (!isCompleteToolArgumentBuffer(pending)) break
                 yield* closeToolCall(pending, null)
+                activeToolCalls.delete(openaiIndex)
               }
-              activeToolCalls.clear()
 
               // New tool call starting — close any open thinking block first
               if (hasEmittedThinkingStart && !hasClosedThinking) {
