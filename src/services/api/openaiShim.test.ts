@@ -2508,6 +2508,114 @@ test('streaming: thinking block closed before tool call', async () => {
   expect(thinkingStart?.content_block?.type).toBe('thinking')
 })
 
+test('streaming: closes a tool block as soon as the next tool call starts', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'deepseek-chat',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call-1',
+                  type: 'function',
+                  function: { name: 'Bash', arguments: '{"command":"ls"}' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      // Second tool call starts — OpenAI streams calls sequentially, so the
+      // first call's arguments are complete here and its block must close now
+      // rather than waiting for finish_reason.
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'deepseek-chat',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 1,
+                  id: 'call-2',
+                  type: 'function',
+                  function: { name: 'Read', arguments: '{"file_path":"a.ts"}' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'deepseek-chat',
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      },
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'deepseek-chat',
+      system: 'test system',
+      messages: [{ role: 'user', content: 'do two things' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) {
+    events.push(event)
+  }
+
+  // Indices of key events in stream order.
+  const secondToolStartIdx = events.findIndex(
+    e =>
+      e.type === 'content_block_start' &&
+      (e.content_block as Record<string, unknown>)?.id === 'call-2',
+  )
+  const firstToolStopIdx = events.findIndex(
+    e => e.type === 'content_block_stop' && e.index === 0,
+  )
+  const finishIdx = events.findIndex(e => e.type === 'message_delta')
+
+  expect(secondToolStartIdx).toBeGreaterThanOrEqual(0)
+  expect(finishIdx).toBeGreaterThanOrEqual(0)
+  // call-1 closes before call-2 starts streaming and before finish_reason.
+  expect(firstToolStopIdx).toBeGreaterThanOrEqual(0)
+  expect(firstToolStopIdx).toBeLessThan(secondToolStartIdx)
+  expect(firstToolStopIdx).toBeLessThan(finishIdx)
+
+  // Both tool blocks still close exactly once and keep their arguments.
+  const stops = events.filter(e => e.type === 'content_block_stop')
+  expect(stops.map(e => e.index)).toEqual([0, 1])
+  const firstArgs = events
+    .filter(
+      e =>
+        e.type === 'content_block_delta' &&
+        e.index === 0 &&
+        (e.delta as Record<string, unknown>)?.type === 'input_json_delta',
+    )
+    .map(e => (e.delta as Record<string, unknown>).partial_json)
+    .join('')
+  expect(firstArgs).toBe('{"command":"ls"}')
+})
+
 test('streaming: strips <think> tag block from assistant content deltas', async () => {
   globalThis.fetch = (async () => {
     const chunks = makeStreamChunks([

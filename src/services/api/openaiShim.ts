@@ -764,16 +764,14 @@ async function* openaiStreamToAnthropic(
 ): AsyncGenerator<AnthropicStreamEvent> {
   const messageId = makeMessageId()
   let contentBlockIndex = 0
-  const activeToolCalls = new Map<
-    number,
-    {
-      id: string
-      name: string
-      index: number
-      jsonBuffer: string
-      normalizeAtStop: boolean
-    }
-  >()
+  type ActiveToolCall = {
+    id: string
+    name: string
+    index: number
+    jsonBuffer: string
+    normalizeAtStop: boolean
+  }
+  const activeToolCalls = new Map<number, ActiveToolCall>()
   let hasEmittedContentStart = false
   let hasEmittedThinkingStart = false
   let hasClosedThinking = false
@@ -875,6 +873,78 @@ async function* openaiStreamToAnthropic(
     hasEmittedContentStart = false
   }
 
+  /**
+   * Emit the trailing input_json_delta (normalization / JSON repair) and the
+   * content_block_stop for one tool call.
+   *
+   * `finishReason` is null when the call is closed early because a later call
+   * started. Only a 'length' finish means the buffer may be truncated.
+   */
+  const closeToolCall = async function* (
+    tc: ActiveToolCall,
+    finishReason: string | null,
+  ) {
+    if (tc.normalizeAtStop) {
+      let partialJson: string
+      if (finishReason === 'length') {
+        // Truncated by max tokens — preserve raw buffer to avoid turning an
+        // incomplete tool call into an executable command.
+        partialJson = tc.jsonBuffer
+      } else {
+        const repairedStructuredJson = repairPossiblyTruncatedObjectJson(
+          tc.jsonBuffer,
+        )
+        if (repairedStructuredJson) {
+          partialJson = repairedStructuredJson
+        } else {
+          partialJson = JSON.stringify(
+            normalizeToolArguments(tc.name, tc.jsonBuffer),
+          )
+        }
+      }
+
+      yield {
+        type: 'content_block_delta',
+        index: tc.index,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: partialJson,
+        },
+      }
+      yield { type: 'content_block_stop', index: tc.index }
+      return
+    }
+
+    let suffixToAdd = ''
+    if (tc.jsonBuffer) {
+      try {
+        JSON.parse(tc.jsonBuffer)
+      } catch {
+        const str = tc.jsonBuffer.trimEnd()
+        for (const combo of JSON_REPAIR_SUFFIXES) {
+          try {
+            JSON.parse(str + combo)
+            suffixToAdd = combo
+            break
+          } catch {}
+        }
+      }
+    }
+
+    if (suffixToAdd) {
+      yield {
+        type: 'content_block_delta',
+        index: tc.index,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: suffixToAdd,
+        },
+      }
+    }
+
+    yield { type: 'content_block_stop', index: tc.index }
+  }
+
   try {
     while (true) {
       const { done, value } = await readWithTimeout()
@@ -953,6 +1023,15 @@ async function* openaiStreamToAnthropic(
         if (delta.tool_calls) {
           for (const tc of delta.tool_calls) {
             if (tc.id && tc.function?.name) {
+              // A new tool call means every earlier call has finished sending
+              // its arguments (OpenAI streams tool calls sequentially). Close
+              // those blocks now so query.ts can start executing them while
+              // this and later calls are still streaming.
+              for (const pending of activeToolCalls.values()) {
+                yield* closeToolCall(pending, null)
+              }
+              activeToolCalls.clear()
+
               // New tool call starting — close any open thinking block first
               if (hasEmittedThinkingStart && !hasClosedThinking) {
                 yield { type: 'content_block_stop', index: contentBlockIndex }
@@ -1044,68 +1123,11 @@ async function* openaiStreamToAnthropic(
           if (hasEmittedContentStart) {
             yield* closeActiveContentBlock()
           }
-          // Close active tool calls
-          for (const [, tc] of activeToolCalls) {
-            if (tc.normalizeAtStop) {
-              let partialJson: string
-              if (choice.finish_reason === 'length') {
-                // Truncated by max tokens — preserve raw buffer to avoid
-                // turning an incomplete tool call into an executable command
-                partialJson = tc.jsonBuffer
-              } else {
-                const repairedStructuredJson = repairPossiblyTruncatedObjectJson(
-                  tc.jsonBuffer,
-                )
-                if (repairedStructuredJson) {
-                  partialJson = repairedStructuredJson
-                } else {
-                  partialJson = JSON.stringify(
-                    normalizeToolArguments(tc.name, tc.jsonBuffer),
-                  )
-                }
-              }
-
-              yield {
-                type: 'content_block_delta',
-                index: tc.index,
-                delta: {
-                  type: 'input_json_delta',
-                  partial_json: partialJson,
-                },
-              }
-              yield { type: 'content_block_stop', index: tc.index }
-              continue
-            }
-
-            let suffixToAdd = ''
-            if (tc.jsonBuffer) {
-              try {
-                JSON.parse(tc.jsonBuffer)
-              } catch {
-                const str = tc.jsonBuffer.trimEnd()
-                for (const combo of JSON_REPAIR_SUFFIXES) {
-                  try {
-                    JSON.parse(str + combo)
-                    suffixToAdd = combo
-                    break
-                  } catch {}
-                }
-              }
-            }
-
-            if (suffixToAdd) {
-              yield {
-                type: 'content_block_delta',
-                index: tc.index,
-                delta: {
-                  type: 'input_json_delta',
-                  partial_json: suffixToAdd,
-                },
-              }
-            }
-
-            yield { type: 'content_block_stop', index: tc.index }
+          // Close any tool calls still open at finish_reason.
+          for (const tc of activeToolCalls.values()) {
+            yield* closeToolCall(tc, choice.finish_reason)
           }
+          activeToolCalls.clear()
 
           const stopReason =
             choice.finish_reason === 'tool_calls'
