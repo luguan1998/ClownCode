@@ -1,3 +1,5 @@
+import { parseJsonWithRepair } from '../../utils/jsonRepair.js'
+
 const STRING_ARGUMENT_TOOL_FIELDS: Record<string, string> = {
   Bash: 'command',
   Read: 'file_path',
@@ -58,6 +60,23 @@ export function normalizeToolArguments(
     // and let Zod schema validation produce a meaningful error
     return parsed
   } catch {
+    // One conservative repair pass (raw control chars / invalid escapes)
+    // before treating the payload as a plain string. Weak models frequently
+    // emit literal newlines or `\d`-style escapes inside JSON strings.
+    const repaired = parseJsonWithRepair(rawArguments)
+    if (repaired.ok) {
+      if (isRecord(repaired.value)) {
+        return repaired.value
+      }
+      if (typeof repaired.value === 'string' && !isBlankString(repaired.value)) {
+        return (
+          wrapPlainStringToolArguments(toolName, repaired.value) ??
+          repaired.value
+        )
+      }
+      return repaired.value
+    }
+
     // rawArguments is not valid JSON — treat as a plain string
     if (isBlankString(rawArguments) || isLikelyStructuredObjectLiteral(rawArguments)) {
       // Blank or looks like a malformed object literal — don't wrap into

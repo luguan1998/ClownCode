@@ -3280,3 +3280,170 @@ test('injects semantic assistant message when tool result is followed by user me
   expect(semanticMsg.content).toBe('[Tool execution interrupted by user]')
 })
 
+test('streaming: accepts reasoning / reasoning_text aliases as thinking', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [
+          {
+            index: 0,
+            delta: { role: 'assistant', reasoning: 'step one. ' },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_content: 'step two.' },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [
+          {
+            index: 0,
+            delta: { content: 'answer' },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      },
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'reasoning-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of result.data) {
+    events.push(event)
+  }
+
+  const thinking = events
+    .filter(
+      e =>
+        e.type === 'content_block_delta' &&
+        (e.delta as Record<string, unknown>)?.type === 'thinking_delta',
+    )
+    .map(e => (e.delta as Record<string, unknown>).thinking)
+    .join('')
+  expect(thinking).toBe('step one. step two.')
+})
+
+test('streaming: duplicate reasoning aliases in one chunk are not duplicated', async () => {
+  globalThis.fetch = (async (_input, _init) => {
+    const chunks = makeStreamChunks([
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              reasoning_content: 'same text',
+              reasoning: 'same text',
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'reasoning-model',
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      },
+    ])
+    return makeSseResponse(chunks)
+  }) as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'reasoning-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const deltas: string[] = []
+  for await (const event of result.data) {
+    if (
+      event.type === 'content_block_delta' &&
+      (event.delta as Record<string, unknown>)?.type === 'thinking_delta'
+    ) {
+      deltas.push(
+        String((event.delta as Record<string, unknown>).thinking ?? ''),
+      )
+    }
+  }
+  expect(deltas).toEqual(['same text'])
+})
+
+test('non-streaming: accepts reasoning alias as thinking block', async () => {
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-1',
+        model: 'reasoning-model',
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              reasoning: 'I thought about it.',
+              content: 'The answer.',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: 1,
+          completion_tokens: 2,
+          total_tokens: 3,
+        },
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    )
+  }) as unknown as FetchType
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = (await client.beta.messages.create({
+    model: 'reasoning-model',
+    messages: [{ role: 'user', content: 'hi' }],
+    max_tokens: 64,
+    stream: false,
+  })) as { content: Array<Record<string, unknown>> }
+
+  expect(result.content).toEqual([
+    { type: 'thinking', thinking: 'I thought about it.' },
+    { type: 'text', text: 'The answer.' },
+  ])
+})

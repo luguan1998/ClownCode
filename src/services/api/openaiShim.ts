@@ -20,6 +20,7 @@
 import { APIError } from '@anthropic-ai/sdk'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
+import { repairJsonText } from '../../utils/jsonRepair.js'
 import { redactSecretValueForDisplay } from '../../utils/providerSecrets.js'
 import { sanitizeSchemaForOpenAICompat } from '../../utils/schemaSanitizer.js'
 import {
@@ -683,6 +684,29 @@ function convertTools(
 // Streaming: OpenAI SSE → Anthropic stream events
 // ---------------------------------------------------------------------------
 
+const REASONING_TEXT_FIELDS = [
+  'reasoning_content',
+  'reasoning',
+  'reasoning_text',
+] as const
+
+/**
+ * Return the first non-empty reasoning string from a provider delta/message.
+ * Providers disagree on the field name (llama.cpp: reasoning_content,
+ * others: reasoning / reasoning_text) and some send several aliases with the
+ * same text — taking the first avoids duplicating thinking blocks.
+ */
+function firstReasoningText(
+  source: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!source) return null
+  for (const field of REASONING_TEXT_FIELDS) {
+    const value = source[field]
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return null
+}
+
 interface OpenAIStreamChunk {
   id: string
   object: string
@@ -693,6 +717,8 @@ interface OpenAIStreamChunk {
       role?: string
       content?: string | null
       reasoning_content?: string | null
+      reasoning?: string | null
+      reasoning_text?: string | null
       tool_calls?: Array<{
         index: number
         id?: string
@@ -734,23 +760,35 @@ const JSON_REPAIR_SUFFIXES = [
 ]
 
 function repairPossiblyTruncatedObjectJson(raw: string): string | null {
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? raw
-      : null
-  } catch {
+  // Try the raw payload and a conservatively repaired variant (raw control
+  // characters / invalid escapes inside strings), each before and after
+  // truncation-suffix repair. The repaired variant is only used as a
+  // replacement when the model's deltas were withheld for this call.
+  const candidates = [raw]
+  const repairedText = repairJsonText(raw)
+  if (repairedText !== raw) candidates.push(repairedText)
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return candidate
+      }
+    } catch {}
+  }
+
+  for (const candidate of candidates) {
+    const str = candidate.trimEnd()
     for (const combo of JSON_REPAIR_SUFFIXES) {
       try {
-        const repaired = raw + combo
-        const parsed = JSON.parse(repaired)
+        const parsed = JSON.parse(str + combo)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return repaired
+          return str + combo
         }
       } catch {}
     }
-    return null
   }
+  return null
 }
 
 /**
@@ -972,9 +1010,13 @@ async function* openaiStreamToAnthropic(
         const delta = choice.delta
 
         // Reasoning models (e.g. GLM-5, DeepSeek) may stream chain-of-thought
-        // in `reasoning_content` before the actual reply appears in `content`.
-        // Emit reasoning as a thinking block and content as a text block.
-        if (delta.reasoning_content != null && delta.reasoning_content !== '') {
+        // before the actual reply appears in `content`. Field names vary by
+        // provider; accept the first non-empty alias. Emit reasoning as a
+        // thinking block and content as a text block.
+        const reasoningDelta = firstReasoningText(
+          delta as Record<string, unknown>,
+        )
+        if (reasoningDelta !== null) {
           if (!hasEmittedThinkingStart) {
             yield {
               type: 'content_block_start',
@@ -986,7 +1028,7 @@ async function* openaiStreamToAnthropic(
           yield {
             type: 'content_block_delta',
             index: contentBlockIndex,
-            delta: { type: 'thinking_delta', thinking: delta.reasoning_content },
+            delta: { type: 'thinking_delta', thinking: reasoningDelta },
           }
         }
 
@@ -1800,6 +1842,8 @@ class OpenAIShimMessages {
             | null
             | Array<{ type?: string; text?: string }>
           reasoning_content?: string | null
+          reasoning?: string | null
+          reasoning_text?: string | null
           tool_calls?: Array<{
             id: string
             function: { name: string; arguments: string }
@@ -1821,11 +1865,14 @@ class OpenAIShimMessages {
     const choice = data.choices?.[0]
     const content: Array<Record<string, unknown>> = []
 
-    // Some reasoning models (e.g. GLM-5) put their chain-of-thought in
-    // reasoning_content while content stays null. Preserve it as a thinking
-    // block, but do not surface it as visible assistant text.
-    const reasoningText = choice?.message?.reasoning_content
-    if (typeof reasoningText === 'string' && reasoningText) {
+    // Some reasoning models (e.g. GLM-5) put their chain-of-thought in a
+    // reasoning field while content stays null. Providers name it
+    // differently; accept the first non-empty alias. Preserve it as a
+    // thinking block, but do not surface it as visible assistant text.
+    const reasoningText = firstReasoningText(
+      choice?.message as Record<string, unknown> | undefined,
+    )
+    if (reasoningText !== null) {
       content.push({ type: 'thinking', thinking: reasoningText })
     }
     const rawContent =

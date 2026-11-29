@@ -154,6 +154,7 @@ import { hasEmbeddedSearchTools } from './embeddedTools.js'
 import { formatFileSize } from './format.js'
 import { validateImagesForAPI } from './imageValidation.js'
 import { safeParseJSON } from './json.js'
+import { parseJsonWithRepair } from './jsonRepair.js'
 import { logError, logMCPDebug } from './log.js'
 import { normalizeLegacyToolName } from './permissions/permissionRuleParser.js'
 import {
@@ -2641,7 +2642,20 @@ export function normalizeContentFromAPI(
         // TODO: This needs patching as recursive fields can still be stringified
         let normalizedInput: unknown
         if (typeof contentBlock.input === 'string') {
-          const parsed = safeParseJSON(contentBlock.input)
+          // Weak third-party models sometimes emit raw control characters or
+          // invalid escapes inside string values. Try the cheap parse first,
+          // then one conservative repair pass before falling back to {}.
+          let parsed = safeParseJSON(contentBlock.input, false)
+          if (parsed === null && contentBlock.input.length > 0) {
+            const repaired = parseJsonWithRepair(contentBlock.input)
+            if (repaired.ok) {
+              parsed = repaired.value
+              logForDebugging(
+                'tool input JSON repaired (control chars/invalid escapes)',
+                { level: 'warn' },
+              )
+            }
+          }
           if (parsed === null && contentBlock.input.length > 0) {
             // TET/FC-v3 diagnostic: the streamed tool input JSON failed to
             // parse. We fall back to {} which means downstream validation
